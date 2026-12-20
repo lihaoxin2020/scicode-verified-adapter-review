@@ -154,79 +154,83 @@ def test_require_oracle_prevalidation(tmp_output_dir: Path):
     assert len(list(tmp_output_dir.iterdir())) == 0
 
 
-def test_verifier_sentinel_blocks_early_exit():
-    """Verify that solutions attempting early SystemExit(0) are blocked by the verifier sentinel."""
+def _grade_step(tmp_path, monkeypatch, solution, problem):
+    """Run the real step runner on *solution* with a stub target loader (targets are 42)."""
     template_tests = (
         ADAPTER_ROOT / "src" / "scicode_verified" / "task-template" / "tests"
     )
     sys.path.insert(0, str(template_tests))
     import test_outputs
 
-    dummy_problem = {"problem_id": "999", "required_dependencies": "", "sub_steps": []}
-    dummy_step = {"step_number": "999.1", "test_cases": ["assert True"]}
-
-    # Script attempting sys.exit(0)
-    early_exit_script = test_outputs.build_script(
-        dummy_problem, "import sys\nsys.exit(0)", dummy_step
+    tests, app = tmp_path / "tests", tmp_path / "app"
+    tests.mkdir()
+    app.mkdir()
+    (tests / "step_runner.py").write_text((template_tests / "step_runner.py").read_text())
+    (tests / "scicode_utils.py").write_text(
+        "def process_hdf5_to_tuple(step, n, path):\n    return [42] * n\n"
     )
-    assert not test_outputs.run_script(sys.executable, early_exit_script)
-
-    # Script attempting raise SystemExit(0)
-    raise_exit_script = test_outputs.build_script(
-        dummy_problem, "raise SystemExit(0)", dummy_step
+    (tests / "problem_data.json").write_text(json.dumps(problem))
+    (app / "solution.py").write_text(solution)
+    monkeypatch.setattr(test_outputs, "TESTS_DIR", tests)
+    monkeypatch.setattr(
+        test_outputs,
+        "SUBENV",
+        {**os.environ, "SCV_TESTS_DIR": str(tests), "SCV_APP_DIR": str(app)},
     )
-    assert not test_outputs.run_script(sys.executable, raise_exit_script)
+    return test_outputs.run_step(sys.executable, len(problem["sub_steps"]) - 1)
 
 
-def test_verifier_gold_code_override_order():
-    """Verify that injected skip-step gold code appears AFTER agent code to guarantee precedence."""
-    template_tests = (
-        ADAPTER_ROOT / "src" / "scicode_verified" / "task-template" / "tests"
-    )
-    sys.path.insert(0, str(template_tests))
-    import test_outputs
+_ONE_STEP = {
+    "problem_id": "999",
+    "required_dependencies": "import math",
+    "sub_steps": [{"step_number": "999.1", "test_cases": ["assert f() == target"]}],
+}
 
-    dummy_problem = {
+
+def test_verifier_passes_correct_answer(tmp_path, monkeypatch):
+    assert _grade_step(tmp_path, monkeypatch, "def f():\n    return 42", _ONE_STEP)
+
+
+def test_verifier_fails_wrong_answer(tmp_path, monkeypatch):
+    assert not _grade_step(tmp_path, monkeypatch, "def f():\n    return 41", _ONE_STEP)
+
+
+@pytest.mark.parametrize(
+    "solution",
+    [
+        "import sys\nsys.exit(0)",
+        "raise SystemExit(0)",
+        "def f():\n    return target",
+    ],
+)
+def test_verifier_blocks_early_exit_and_target_global(tmp_path, monkeypatch, solution):
+    """Exiting 0 before the tests, or returning the grader's `target`, must not pass."""
+    assert not _grade_step(tmp_path, monkeypatch, solution, _ONE_STEP)
+
+
+def test_verifier_ignores_submission_output(tmp_path, monkeypatch):
+    """Printing (even without a newline) does not change the verdict."""
+    solution = "def f():\n    print('progress', end='')\n    return 42"
+    assert _grade_step(tmp_path, monkeypatch, solution, _ONE_STEP)
+
+
+def test_verifier_gold_code_takes_precedence(tmp_path, monkeypatch):
+    """Gold code of a skip step is defined before the solution loads and wins after it."""
+    problem = {
         "problem_id": "13",
         "required_dependencies": "",
         "sub_steps": [
-            {"step_number": "13.6", "gold_code": "def f():\n    return 'gold'"},
+            {"step_number": "13.6", "skipped": True, "gold_code": "def f():\n    return 42"},
+            {"step_number": "13.7", "test_cases": ["assert g() == target and AT_LOAD == 42"]},
         ],
     }
-    dummy_step = {"step_number": "13.7", "test_cases": []}
-    solution = "def f():\n    return 'bad_agent'"
-    script = test_outputs.build_script(dummy_problem, solution, dummy_step)
-    # Gold code is available before the solution (for module-load references)
-    # and re-bound after the solution (for override precedence).
-    assert script.index("return 'gold'") < script.index("return 'bad_agent'")
-    assert script.rindex("return 'gold'") > script.index("return 'bad_agent'")
+    solution = "AT_LOAD = f()\ndef f():\n    return 'agent'\ndef g():\n    return f()"
+    assert _grade_step(tmp_path, monkeypatch, solution, problem)
 
 
-def test_verifier_future_imports_hoisting():
-    """Verify that from __future__ imports in candidate code are hoisted to the top of the script."""
-    template_tests = (
-        ADAPTER_ROOT / "src" / "scicode_verified" / "task-template" / "tests"
-    )
-    sys.path.insert(0, str(template_tests))
-    import test_outputs
-
-    dummy_problem = {
-        "problem_id": "13",
-        "required_dependencies": "import math",
-        "sub_steps": [
-            {"step_number": "13.6", "gold_code": "def f():\n    return 'gold'"},
-        ],
-    }
-    dummy_step = {"step_number": "13.7", "test_cases": []}
-    solution = "from __future__ import annotations\n\ndef g():\n    return f()"
-    script = test_outputs.build_script(dummy_problem, solution, dummy_step)
-
-    # Future import must appear as the very first non-empty line of the script
-    first_non_empty_line = next(line for line in script.splitlines() if line.strip())
-    assert first_non_empty_line == "from __future__ import annotations"
-
-    # Script must compile cleanly without SyntaxError: from __future__ imports must occur at the beginning of the file
-    compile(script, "<test>", "exec")
+def test_verifier_accepts_future_imports(tmp_path, monkeypatch):
+    solution = "from __future__ import annotations\n\ndef f() -> int:\n    return 42"
+    assert _grade_step(tmp_path, monkeypatch, solution, _ONE_STEP)
 
 
 def test_qualified_problem_id_selection(tmp_output_dir: Path):
@@ -284,28 +288,6 @@ def test_atomic_rollback_on_failure(
     backup_dirs = list(tmp_output_dir.glob(".backup_*"))
     assert len(tmp_dirs) == 0
     assert len(backup_dirs) == 0
-
-
-def test_future_import_inside_docstring_not_hoisted():
-    """Verify that from __future__ inside strings or docstrings is never hoisted out."""
-    template_tests = (
-        ADAPTER_ROOT / "src" / "scicode_verified" / "task-template" / "tests"
-    )
-    sys.path.insert(0, str(template_tests))
-    import test_outputs
-
-    code_with_docstring = (
-        '"""\n'
-        "Example snippet:\n"
-        "from __future__ import annotations\n"
-        '"""\n'
-        "from __future__ import division\n"
-        "x = 10\n"
-    )
-    futures, rest = test_outputs.partition_future_imports(code_with_docstring)
-    assert futures == ["from __future__ import division"]
-    assert "from __future__ import annotations" in rest
-    assert '"""\nExample snippet:\nfrom __future__ import annotations\n"""' in rest
 
 
 def test_duplicate_and_qualified_task_ids_deduplicated(tmp_output_dir: Path):

@@ -479,10 +479,10 @@ class SciCodeVerifiedAdapter:
             self._write_solution(staging_dir, record)
             self._write_test_sh(staging_dir)
             self._copy_test_support(staging_dir)
-            shutil.copy2(
-                TEMPLATE_DIR / "tests" / "test_outputs.py",
-                staging_dir / "tests" / "test_outputs.py",
-            )
+            for name in ("test_outputs.py", "step_runner.py"):
+                shutil.copy2(
+                    TEMPLATE_DIR / "tests" / name, staging_dir / "tests" / name
+                )
             self._write_problem_data(staging_dir, record)
             shutil.copy2(
                 self.data_dir / MANIFEST_FILENAME,
