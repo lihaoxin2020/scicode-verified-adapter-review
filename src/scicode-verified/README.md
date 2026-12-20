@@ -195,19 +195,20 @@ Setup:
 cd src/scicode-verified
 uv sync
 
-# The historical v2 reference and data must be used together.
+# The v2.2 source and its targets must be used together.
 git clone https://github.com/flyingwagner/scicode-verified.git /absolute/path/to/scicode-verified
-git -C /absolute/path/to/scicode-verified checkout f9b1b421ec06977f8412eda5fae47d843deb1046
+git -C /absolute/path/to/scicode-verified checkout a7b0a308b99cb010e51bfdee535059c3ebe5e8b0
 export HARBOR_SCICODE_VERIFIED_BENCHMARK_DIR=/absolute/path/to/scicode-verified
 
 # Set environment variable pointing to the cleaned test dataset
-export HARBOR_SCICODE_VERIFIED_TEST_DATA_PATH="/absolute/path/to/scicode-verified/scicode_verified/test_data_cleaned.h5"
+export HARBOR_SCICODE_VERIFIED_TEST_DATA_PATH="/absolute/path/to/test_data_cleaned.h5"
 ```
 
-The historical GitHub `data` release contains v2 HDF5 targets
-(`2b41a7df40ddc23ce651ec05b8ecb6f8`); the generator verifies them against the
-pinned v2 manifest and can fetch them when not available locally. Do not pair
-these targets with the v2.2 manifest or evaluator.
+The v2.2 HDF5 targets (`32c5602f2bf08393f917f03ff0b80d40`) are published in the
+Hugging Face dataset `shhu2001/SciCode-Verified` at revision `v2.2`; the generator
+verifies a local copy against the pinned v2.2 manifest and downloads the file when
+it is not available locally. Targets of other releases (for example the v2 file in
+the GitHub `data` release) are rejected.
 
 ## Troubleshooting
 

@@ -2,12 +2,13 @@
 Harbor adapter for the corrected SciCode-Verified benchmark.
 
 Converts the 64 verifiable test problems (287 scored sub-steps) of the
-SciCode-Verified v2 release into Harbor tasks. Twenty tasks ship authored
+SciCode-Verified v2.2 release into Harbor tasks. Twenty tasks ship authored
 reference solutions; the other 44 do not have an authored oracle.
 
 Data source (immutable, md5-pinned):
-    https://github.com/flyingwagner/scicode-verified/tree/f9b1b421ec06977f8412eda5fae47d843deb1046
-    (v2 source; the GitHub "data" release supplies matching targets)
+    https://github.com/flyingwagner/scicode-verified/tree/a7b0a308b99cb010e51bfdee535059c3ebe5e8b0
+    (v2.2 source; the targets come from the Hugging Face dataset
+    shhu2001/SciCode-Verified at revision v2.2)
 
     scicode_verified/problems_test.jsonl
     scicode_verified/test_data_cleaned.h5   (~1.1 GB, downloaded, never baked into an image)
@@ -40,6 +41,7 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -118,12 +120,14 @@ BENCHMARK_DIR_ENV_VAR = "HARBOR_SCICODE_VERIFIED_BENCHMARK_DIR"
 TEST_DATA_FILENAME = "test_data_cleaned.h5"
 JSONL_FILENAME = "problems_test.jsonl"
 MANIFEST_FILENAME = "manifest.json"
-UPSTREAM_REVISION = "f9b1b421ec06977f8412eda5fae47d843deb1046"
+UPSTREAM_REVISION = "a7b0a308b99cb010e51bfdee535059c3ebe5e8b0"
+HF_DATASET = "shhu2001/SciCode-Verified"
+HF_REVISION = "v2.2"
 PINNED_MANIFEST_FIELDS = {
-    "version": "v2",
-    "problems_test_jsonl_md5": "5c604d8dbf52642bd94e13b92c8f52eb",
-    "h5_md5": "2b41a7df40ddc23ce651ec05b8ecb6f8",
-    "targets_set_md5": "bb3efd2782252c201b507fa89c0ada89",
+    "version": "v2.2",
+    "problems_test_jsonl_md5": "e107a70b4de390c25852348c19567d33",
+    "h5_md5": "32c5602f2bf08393f917f03ff0b80d40",
+    "targets_set_md5": "064b162ca10054934164c9169aba2bdb",
 }
 DEFAULT_CACHE = (
     Path.home() / ".cache" / "harbor" / "scicode-verified" / TEST_DATA_FILENAME
@@ -186,6 +190,9 @@ class SciCodeVerifiedAdapter:
         task_ids: list[str] | None = None,
         split: str = "full",
         require_oracle: bool = False,
+        with_background: bool = False,
+        agent_timeout_sec: float | None = None,
+        agent_python_env: str | None = None,
         **kwargs,
     ) -> None:
         self.output_dir = Path(output_dir)
@@ -194,6 +201,9 @@ class SciCodeVerifiedAdapter:
         self.task_ids = list(task_ids) if task_ids else None
         self.split = split
         self.require_oracle = require_oracle
+        self.with_background = with_background
+        self.agent_timeout_sec = agent_timeout_sec
+        self.agent_python_env = agent_python_env
         self.benchmark_dir = self._resolve_benchmark_dir(benchmark_dir)
         self._manifest: dict | None = None
         self._records: dict[str, dict] | None = None
@@ -226,7 +236,7 @@ class SciCodeVerifiedAdapter:
             if any(manifest.get(key) != expected for key, expected in PINNED_MANIFEST_FIELDS.items()):
                 raise RuntimeError(
                     "Unsupported SciCode-Verified dataset manifest. This adapter expects "
-                    f"upstream revision {UPSTREAM_REVISION} (v2); v2.2 inputs are not interchangeable."
+                    f"upstream revision {UPSTREAM_REVISION} ({HF_REVISION}); files of other releases are not interchangeable."
                 )
             self._manifest = manifest
         return self._manifest
@@ -292,24 +302,17 @@ class SciCodeVerifiedAdapter:
                 logger.info("Downstream test_data.h5 already verified at %s", dest)
                 return dest
             dest.unlink()  # stale/corrupt; re-download
+        url = f"https://huggingface.co/datasets/{HF_DATASET}/resolve/{HF_REVISION}/{TEST_DATA_FILENAME}"
         logger.warning(
-            "test_data.h5 (~1.1 GB) not found or unverified locally; downloading the "
-            "SciCode-Verified v2 data release to %s",
+            "test_data.h5 (~1.1 GB) not found or unverified locally; downloading %s to %s",
+            url,
             dest,
         )
-        subprocess.run(
-            [
-                "gh",
-                "release",
-                "download",
-                "data",
-                "--repo",
-                "flyingwagner/scicode-verified",
-                "--dir",
-                str(self.data_dir),
-            ],
-            check=True,
-        )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        partial = dest.with_name(dest.name + ".part")
+        with urllib.request.urlopen(url) as response, partial.open("wb") as out:
+            shutil.copyfileobj(response, out, length=1 << 20)
+        partial.replace(dest)
         got = _md5(dest, label=str(dest))
         if got != expected:
             raise RuntimeError(
@@ -457,20 +460,29 @@ class SciCodeVerifiedAdapter:
             (staging_dir / "solution").mkdir(exist_ok=True)
             (staging_dir / "tests").mkdir(exist_ok=True)
 
-            self._write_task_toml(staging_dir, record)
+            self._write_task_toml(staging_dir, record, self.agent_timeout_sec)
             self._write_instruction(staging_dir, record)
             shutil.copy2(
                 TEMPLATE_DIR / "environment" / "Dockerfile",
                 staging_dir / "environment" / "Dockerfile",
             )
             self._write_verifier_environment(staging_dir)
+            if self.agent_python_env:
+                # Agent image only (the verifier Dockerfile was derived above): make one of
+                # the grading environments the default `python`, so the required
+                # dependencies import without an install step.
+                agent_dockerfile = staging_dir / "environment" / "Dockerfile"
+                agent_dockerfile.write_text(
+                    agent_dockerfile.read_text().rstrip()
+                    + f"\nENV PATH=/opt/scicode-verified/envs/{self.agent_python_env}/bin:$PATH\n"
+                )
             self._write_solution(staging_dir, record)
             self._write_test_sh(staging_dir)
             self._copy_test_support(staging_dir)
-            shutil.copy2(
-                TEMPLATE_DIR / "tests" / "test_outputs.py",
-                staging_dir / "tests" / "test_outputs.py",
-            )
+            for name in ("test_outputs.py", "step_runner.py"):
+                shutil.copy2(
+                    TEMPLATE_DIR / "tests" / name, staging_dir / "tests" / name
+                )
             self._write_problem_data(staging_dir, record)
             shutil.copy2(
                 self.data_dir / MANIFEST_FILENAME,
@@ -546,7 +558,7 @@ class SciCodeVerifiedAdapter:
         )
 
     @staticmethod
-    def _write_task_toml(task_dir: Path, record: dict) -> None:
+    def _write_task_toml(task_dir: Path, record: dict, agent_timeout_sec: float | None = None) -> None:
         template = (TEMPLATE_DIR / "task.toml").read_text(encoding="utf-8")
         description = (
             "Science problem converted from the SciCode-Verified corrected benchmark: "
@@ -559,6 +571,11 @@ class SciCodeVerifiedAdapter:
             .replace("{problem_description_toml}", json.dumps(description, ensure_ascii=False))
             .replace("{scicode_num_steps}", str(len(record["sub_steps"])))
         )
+        if agent_timeout_sec is not None:
+            marker = '[agent]\nnetwork_mode = "public"\ntimeout_sec = 3600.0'
+            if marker not in content:
+                raise RuntimeError("task.toml template: agent section not found")
+            content = content.replace(marker, marker.replace("3600.0", f"{float(agent_timeout_sec)}"))
         (task_dir / "task.toml").write_text(content, encoding="utf-8")
 
     def _gold_for(self, record: dict) -> dict[tuple[str, int], str]:
@@ -603,7 +620,7 @@ class SciCodeVerifiedAdapter:
             if sp:
                 lines += [sp, ""]
             bg = (step.get("step_background") or "").strip()
-            if bg:
+            if bg and self.with_background:
                 lines += ["### Scientific Background", bg, ""]
             header = (step.get("function_header") or "").strip()
             if header:

@@ -12,11 +12,11 @@ Grading, faithful to upstream eval_clean/run_deepseek_eval.py score_step:
   1. Hard-gate on the released data checksums. manifest.json pins the MD5 of
      problems_test.jsonl and test_data.h5; if the mounted (or shipped) data does
      not match, verification errors without emitting a reward.
-  2. For every scored sub-step, assemble a cumulative script:
-         deps + gold(skip steps) + /app/solution.py + parse import + target loads
-         + the step's test cases
-  3. Run that script under EACH grading environment (2024 pin, 2025 current) via
-     that environment's own python, and PASS the step if ANY environment exits 0
+  2. Every scored sub-step is graded by step_runner.py, which executes
+         deps + gold(skip steps) + /app/solution.py + gold(skip steps)
+     as one module and then runs the step's test cases in a copy of its namespace.
+  3. Run that under EACH grading environment (2024 pin, 2025 current) via
+     that environment's own python, and PASS the step if ANY environment passes
      (short-circuits on the first pass) — the OR. This reproduces upstream's
      multi-version OR grading and is robust to numpy/scipy API drift.
   4. reward = fraction of scored sub-steps passed.
@@ -30,14 +30,10 @@ container they keep their mounted defaults.
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import os
-import re
 import subprocess
 import sys
-import tempfile
-import tokenize
 import uuid
 from pathlib import Path
 
@@ -161,162 +157,43 @@ def verify_data() -> bool:
     return True
 
 
-def run_script(py: str, script: str) -> bool:
-    """Run *script* under environment *py*; True iff it exits 0 and passes all assertions."""
+def run_step(py: str, step_index: int) -> bool:
+    """Grade sub-step *step_index* under environment *py*; True iff every test case passed.
+
+    step_runner.py reports a pass by writing back, on a pipe only it was given, the
+    one-time token it read from stdin before running any submitted code.
+    """
     token = uuid.uuid4().hex
-    sentinel = f"__SCICODE_TEST_PASSED_{token}__"
-    run_content = script.replace("__GRADE_SENTINEL_PLACEHOLDER__", sentinel)
-    fd, path = tempfile.mkstemp(suffix=".py", prefix="scv_grade_", dir="/tmp")
-    os.close(fd)
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
     try:
-        Path(path).write_text(run_content)
         p = subprocess.run(
-            [py, path],
+            [py, str(TESTS_DIR / "step_runner.py"), str(write_fd), str(step_index)],
+            input=token + "\n",
             capture_output=True,
             text=True,
             timeout=STEP_TIMEOUT_SEC,
             env=SUBENV,
+            pass_fds=(write_fd,),
         )
+        os.close(write_fd)
+        write_fd = -1
+        try:
+            reported = os.read(read_fd, 256).decode(errors="replace")
+        except BlockingIOError:
+            reported = ""
         if p.returncode != 0 and (p.stderr or "").strip():
             print("    stderr tail:")
             for ln in p.stderr.strip().splitlines()[-4:]:
                 print(f"      {ln}")
-        return p.returncode == 0 and sentinel in (p.stdout or "")
+        return p.returncode == 0 and reported == token
     except subprocess.TimeoutExpired:
         print(f"    [timed out after {STEP_TIMEOUT_SEC}s]")
         return False
     finally:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
-
-
-def partition_future_imports(code: str) -> tuple[list[str], str]:
-    """Separate `from __future__ import ...` statements from other code lines.
-
-    Uses tokenize so that strings/docstrings containing future imports are preserved.
-    """
-    try:
-        tokens = list(tokenize.generate_tokens(io.StringIO(code).readline))
-    except (tokenize.TokenError, IndentationError):
-        # Fallback to line matching if tokenization fails
-        future_imports: list[str] = []
-        other_lines: list[str] = []
-        for line in code.splitlines():
-            if re.match(r"^\s*from\s+__future__\s+import\s+", line):
-                future_imports.append(line.strip())
-            else:
-                other_lines.append(line)
-        return future_imports, "\n".join(other_lines)
-
-    future_line_ranges: list[tuple[int, int]] = []
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if (
-            tok.type == tokenize.NAME
-            and tok.string == "from"
-            and i + 2 < len(tokens)
-            and tokens[i + 1].string == "__future__"
-            and tokens[i + 2].string == "import"
-        ):
-            start_line = tok.start[0]
-            end_line = tok.end[0]
-            for j in range(i + 3, len(tokens)):
-                if tokens[j].type in (tokenize.NEWLINE, tokenize.ENDMARKER):
-                    end_line = tokens[j].end[0]
-                    i = j
-                    break
-            future_line_ranges.append((start_line, end_line))
-        i += 1
-
-    if not future_line_ranges:
-        return [], code
-
-    lines = code.splitlines(keepends=True)
-    future_lines: list[str] = []
-    other_lines: list[str] = []
-
-    line_idx = 1
-    for line in lines:
-        is_future = any(start <= line_idx <= end for start, end in future_line_ranges)
-        if is_future:
-            future_lines.append(line.strip())
-        else:
-            other_lines.append(line)
-        line_idx += 1
-
-    return future_lines, "".join(other_lines)
-
-
-def build_script(problem_data: dict, solution: str, step: dict) -> str:
-    """Assemble the cumulative graded script for one sub-step."""
-    # Hoist all `from __future__ import ...` statements to the very top of the script
-    # so that prepended skip-step code never causes SyntaxError on future imports.
-    all_future_imports: list[str] = []
-
-    def process_segment(code: str) -> str:
-        futures, rest = partition_future_imports(code)
-        for f in futures:
-            if f not in all_future_imports:
-                all_future_imports.append(f)
-        return rest
-
-    deps = problem_data.get("required_dependencies", "").strip()
-    clean_deps = process_segment(deps) if deps else ""
-
-    gold_segments: list[str] = []
-    for sub in problem_data["sub_steps"]:
-        gold = sub.get("gold_code")
-        if gold:
-            gold_segments.append(process_segment(gold))
-
-    clean_solution = process_segment(solution)
-
-    lines: list[str] = []
-
-    # 1. Hoisted future imports at the very beginning of the module
-    if all_future_imports:
-        lines.extend(all_future_imports)
-        lines.append("")
-
-    # 2. Required dependencies
-    if clean_deps:
-        lines.append(clean_deps)
-        lines.append("")
-
-    # 3. Inject gold code for the official skip steps BEFORE the solution
-    # so that if candidate solution references skip-step functions during module loading,
-    # they are defined.
-    for g in gold_segments:
-        lines.append(g)
-        lines.append("")
-
-    # 4. Candidate submitted solution
-    lines.append(clean_solution)
-    lines.append("")
-
-    # 5. Re-inject gold code AFTER the solution to guarantee precedence over skipped steps
-    for g in gold_segments:
-        lines.append(g)
-        lines.append("")
-
-    lines.append("import sys")
-    lines.append(f"sys.path.insert(0, r'{TESTS_DIR.as_posix()}')")
-    lines.append("from scicode_utils import process_hdf5_to_tuple")
-    tests = step.get("test_cases", [])
-    lines.append(
-        f"targets = process_hdf5_to_tuple({step['step_number']!r}, {len(tests)}, r'{H5_PATH.as_posix()}')"
-    )
-    for i, tc in enumerate(tests):
-        lines.append("")
-        lines.append(f"target = targets[{i}]")
-        lines.append(tc)
-    lines.append("")
-    # Print the verification sentinel at the very end after all assertions pass
-    lines.append("print('__GRADE_SENTINEL_PLACEHOLDER__')")
-    return "\n".join(lines)
+        os.close(read_fd)
+        if write_fd != -1:
+            os.close(write_fd)
 
 
 def evaluate() -> None:
@@ -334,7 +211,6 @@ def evaluate() -> None:
         write_reward(0, effective, [], md5_ok=True)
         return
 
-    solution = SOLUTION_PATH.read_text()
     total_correct = 0
     total_scored = 0
     results: list[dict] = []
@@ -347,10 +223,9 @@ def evaluate() -> None:
             continue
 
         total_scored += 1
-        script = build_script(problem_data, solution, step)
         verdicts: dict[str, bool] = {}
         for label, py in GRADING_ENVS:
-            verdicts[label] = run_script(py, script)
+            verdicts[label] = run_step(py, idx)
             if verdicts[label]:
                 break  # OR short-circuit
         ok = any(verdicts.values())
