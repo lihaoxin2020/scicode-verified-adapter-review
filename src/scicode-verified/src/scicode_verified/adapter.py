@@ -2,12 +2,13 @@
 Harbor adapter for the corrected SciCode-Verified benchmark.
 
 Converts the 64 verifiable test problems (287 scored sub-steps) of the
-SciCode-Verified v2 release into Harbor tasks. Twenty tasks ship authored
+SciCode-Verified v2.2 release into Harbor tasks. Twenty tasks ship authored
 reference solutions; the other 44 do not have an authored oracle.
 
 Data source (immutable, md5-pinned):
-    https://github.com/flyingwagner/scicode-verified/tree/f9b1b421ec06977f8412eda5fae47d843deb1046
-    (v2 source; the GitHub "data" release supplies matching targets)
+    https://github.com/flyingwagner/scicode-verified/tree/a7b0a308b99cb010e51bfdee535059c3ebe5e8b0
+    (v2.2 source; the targets come from the Hugging Face dataset
+    shhu2001/SciCode-Verified at revision v2.2)
 
     scicode_verified/problems_test.jsonl
     scicode_verified/test_data_cleaned.h5   (~1.1 GB, downloaded, never baked into an image)
@@ -40,6 +41,7 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -118,12 +120,14 @@ BENCHMARK_DIR_ENV_VAR = "HARBOR_SCICODE_VERIFIED_BENCHMARK_DIR"
 TEST_DATA_FILENAME = "test_data_cleaned.h5"
 JSONL_FILENAME = "problems_test.jsonl"
 MANIFEST_FILENAME = "manifest.json"
-UPSTREAM_REVISION = "f9b1b421ec06977f8412eda5fae47d843deb1046"
+UPSTREAM_REVISION = "a7b0a308b99cb010e51bfdee535059c3ebe5e8b0"
+HF_DATASET = "shhu2001/SciCode-Verified"
+HF_REVISION = "v2.2"
 PINNED_MANIFEST_FIELDS = {
-    "version": "v2",
-    "problems_test_jsonl_md5": "5c604d8dbf52642bd94e13b92c8f52eb",
-    "h5_md5": "2b41a7df40ddc23ce651ec05b8ecb6f8",
-    "targets_set_md5": "bb3efd2782252c201b507fa89c0ada89",
+    "version": "v2.2",
+    "problems_test_jsonl_md5": "e107a70b4de390c25852348c19567d33",
+    "h5_md5": "32c5602f2bf08393f917f03ff0b80d40",
+    "targets_set_md5": "064b162ca10054934164c9169aba2bdb",
 }
 DEFAULT_CACHE = (
     Path.home() / ".cache" / "harbor" / "scicode-verified" / TEST_DATA_FILENAME
@@ -226,7 +230,7 @@ class SciCodeVerifiedAdapter:
             if any(manifest.get(key) != expected for key, expected in PINNED_MANIFEST_FIELDS.items()):
                 raise RuntimeError(
                     "Unsupported SciCode-Verified dataset manifest. This adapter expects "
-                    f"upstream revision {UPSTREAM_REVISION} (v2); v2.2 inputs are not interchangeable."
+                    f"upstream revision {UPSTREAM_REVISION} ({HF_REVISION}); files of other releases are not interchangeable."
                 )
             self._manifest = manifest
         return self._manifest
@@ -292,24 +296,17 @@ class SciCodeVerifiedAdapter:
                 logger.info("Downstream test_data.h5 already verified at %s", dest)
                 return dest
             dest.unlink()  # stale/corrupt; re-download
+        url = f"https://huggingface.co/datasets/{HF_DATASET}/resolve/{HF_REVISION}/{TEST_DATA_FILENAME}"
         logger.warning(
-            "test_data.h5 (~1.1 GB) not found or unverified locally; downloading the "
-            "SciCode-Verified v2 data release to %s",
+            "test_data.h5 (~1.1 GB) not found or unverified locally; downloading %s to %s",
+            url,
             dest,
         )
-        subprocess.run(
-            [
-                "gh",
-                "release",
-                "download",
-                "data",
-                "--repo",
-                "flyingwagner/scicode-verified",
-                "--dir",
-                str(self.data_dir),
-            ],
-            check=True,
-        )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        partial = dest.with_name(dest.name + ".part")
+        with urllib.request.urlopen(url) as response, partial.open("wb") as out:
+            shutil.copyfileobj(response, out, length=1 << 20)
+        partial.replace(dest)
         got = _md5(dest, label=str(dest))
         if got != expected:
             raise RuntimeError(
