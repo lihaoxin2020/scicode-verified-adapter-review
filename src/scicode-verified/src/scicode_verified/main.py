@@ -62,9 +62,9 @@ def main() -> None:
         help="Fail if an authored oracle solution does not exist for any generated task",
     )
     parser.add_argument(
-        "--no-background",
+        "--with-background",
         action="store_true",
-        help="Leave the per-step scientific background out of the instruction",
+        help="Include each step's scientific background in the instruction (default: off, as in the scicode adapter)",
     )
     parser.add_argument(
         "--agent-timeout-sec",
@@ -88,7 +88,7 @@ def main() -> None:
         task_ids=args.task_ids,
         split=args.split,
         require_oracle=args.require_oracle,
-        with_background=not args.no_background,
+        with_background=args.with_background,
         agent_timeout_sec=args.agent_timeout_sec,
         agent_python_env=args.agent_python_env,
     )

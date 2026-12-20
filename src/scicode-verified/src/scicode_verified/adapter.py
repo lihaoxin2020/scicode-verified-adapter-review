@@ -190,7 +190,7 @@ class SciCodeVerifiedAdapter:
         task_ids: list[str] | None = None,
         split: str = "full",
         require_oracle: bool = False,
-        with_background: bool = True,
+        with_background: bool = False,
         agent_timeout_sec: float | None = None,
         agent_python_env: str | None = None,
         **kwargs,
