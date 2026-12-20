@@ -168,7 +168,8 @@ def run_script(py: str, script: str) -> bool:
     The pass marker is a random token that never appears in the script file: it is
     sent on stdin and read by the trusted prelude before any submitted code runs
     (see build_script). The step passes only if the process exits 0 and the token is
-    the last line of stdout, which the prelude prints after the final assertion.
+    the last line of stdout, which the prelude writes on a line of its own (to the
+    stdout it saw at start-up) after the final assertion.
     """
     token = uuid.uuid4().hex
     fd, path = tempfile.mkstemp(suffix=".py", prefix="scv_grade_", dir="/tmp")
@@ -297,6 +298,7 @@ def build_script(problem_data: dict, solution: str, step: dict) -> str:
         "def _scv_bootstrap():",
         "    import sys",
         "    token = sys.stdin.readline().strip()",
+        "    out = sys.stdout",
         f"    sys.path.insert(0, r'{TESTS_DIR.as_posix()}')",
         "    from scicode_utils import process_hdf5_to_tuple",
         f"    targets = process_hdf5_to_tuple({step['step_number']!r}, {len(tests)}, r'{H5_PATH.as_posix()}')",
@@ -307,7 +309,8 @@ def build_script(problem_data: dict, solution: str, step: dict) -> str:
         "            ns['target'] = targets[i]",
         "            exec(compile(test_case, f'<test case {i}>', 'exec'), ns)",
         "        sys.stdout.flush()",
-        "        print(token)",
+        "        out.write('\\n' + token + '\\n')",
+        "        out.flush()",
         "    return finish",
         "_scv_finish = _scv_bootstrap()",
         "del _scv_bootstrap",
