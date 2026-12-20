@@ -190,6 +190,9 @@ class SciCodeVerifiedAdapter:
         task_ids: list[str] | None = None,
         split: str = "full",
         require_oracle: bool = False,
+        with_background: bool = True,
+        agent_timeout_sec: float | None = None,
+        agent_python_env: str | None = None,
         **kwargs,
     ) -> None:
         self.output_dir = Path(output_dir)
@@ -198,6 +201,9 @@ class SciCodeVerifiedAdapter:
         self.task_ids = list(task_ids) if task_ids else None
         self.split = split
         self.require_oracle = require_oracle
+        self.with_background = with_background
+        self.agent_timeout_sec = agent_timeout_sec
+        self.agent_python_env = agent_python_env
         self.benchmark_dir = self._resolve_benchmark_dir(benchmark_dir)
         self._manifest: dict | None = None
         self._records: dict[str, dict] | None = None
@@ -454,13 +460,22 @@ class SciCodeVerifiedAdapter:
             (staging_dir / "solution").mkdir(exist_ok=True)
             (staging_dir / "tests").mkdir(exist_ok=True)
 
-            self._write_task_toml(staging_dir, record)
+            self._write_task_toml(staging_dir, record, self.agent_timeout_sec)
             self._write_instruction(staging_dir, record)
             shutil.copy2(
                 TEMPLATE_DIR / "environment" / "Dockerfile",
                 staging_dir / "environment" / "Dockerfile",
             )
             self._write_verifier_environment(staging_dir)
+            if self.agent_python_env:
+                # Agent image only (the verifier Dockerfile was derived above): make one of
+                # the grading environments the default `python`, so the required
+                # dependencies import without an install step.
+                agent_dockerfile = staging_dir / "environment" / "Dockerfile"
+                agent_dockerfile.write_text(
+                    agent_dockerfile.read_text().rstrip()
+                    + f"\nENV PATH=/opt/scicode-verified/envs/{self.agent_python_env}/bin:$PATH\n"
+                )
             self._write_solution(staging_dir, record)
             self._write_test_sh(staging_dir)
             self._copy_test_support(staging_dir)
@@ -543,7 +558,7 @@ class SciCodeVerifiedAdapter:
         )
 
     @staticmethod
-    def _write_task_toml(task_dir: Path, record: dict) -> None:
+    def _write_task_toml(task_dir: Path, record: dict, agent_timeout_sec: float | None = None) -> None:
         template = (TEMPLATE_DIR / "task.toml").read_text(encoding="utf-8")
         description = (
             "Science problem converted from the SciCode-Verified corrected benchmark: "
@@ -556,6 +571,11 @@ class SciCodeVerifiedAdapter:
             .replace("{problem_description_toml}", json.dumps(description, ensure_ascii=False))
             .replace("{scicode_num_steps}", str(len(record["sub_steps"])))
         )
+        if agent_timeout_sec is not None:
+            marker = '[agent]\nnetwork_mode = "public"\ntimeout_sec = 3600.0'
+            if marker not in content:
+                raise RuntimeError("task.toml template: agent section not found")
+            content = content.replace(marker, marker.replace("3600.0", f"{float(agent_timeout_sec)}"))
         (task_dir / "task.toml").write_text(content, encoding="utf-8")
 
     def _gold_for(self, record: dict) -> dict[tuple[str, int], str]:
@@ -600,7 +620,7 @@ class SciCodeVerifiedAdapter:
             if sp:
                 lines += [sp, ""]
             bg = (step.get("step_background") or "").strip()
-            if bg:
+            if bg and self.with_background:
                 lines += ["### Scientific Background", bg, ""]
             header = (step.get("function_header") or "").strip()
             if header:

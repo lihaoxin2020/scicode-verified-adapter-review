@@ -61,6 +61,23 @@ def main() -> None:
         action="store_true",
         help="Fail if an authored oracle solution does not exist for any generated task",
     )
+    parser.add_argument(
+        "--no-background",
+        action="store_true",
+        help="Leave the per-step scientific background out of the instruction",
+    )
+    parser.add_argument(
+        "--agent-timeout-sec",
+        type=float,
+        default=None,
+        help="Override the agent time limit written to task.toml (default 3600)",
+    )
+    parser.add_argument(
+        "--agent-python-env",
+        choices=["2024", "2025"],
+        default=None,
+        help="Make this grading environment the agent image's default python",
+    )
     args = parser.parse_args()
 
     adapter = SciCodeVerifiedAdapter(
@@ -71,6 +88,9 @@ def main() -> None:
         task_ids=args.task_ids,
         split=args.split,
         require_oracle=args.require_oracle,
+        with_background=not args.no_background,
+        agent_timeout_sec=args.agent_timeout_sec,
+        agent_python_env=args.agent_python_env,
     )
 
     adapter.run()
