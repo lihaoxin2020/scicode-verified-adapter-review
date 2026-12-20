@@ -13,8 +13,9 @@ Grading, faithful to upstream eval_clean/run_deepseek_eval.py score_step:
      problems_test.jsonl and test_data.h5; if the mounted (or shipped) data does
      not match, verification errors without emitting a reward.
   2. For every scored sub-step, assemble a cumulative script:
-         deps + gold(skip steps) + /app/solution.py + parse import + target loads
-         + the step's test cases
+         trusted prelude (pass token, target loads, test cases held in a closure)
+         + deps + gold(skip steps) + /app/solution.py + a call that runs the test
+         cases in a copy of the module namespace
   3. Run that script under EACH grading environment (2024 pin, 2025 current) via
      that environment's own python, and PASS the step if ANY environment exits 0
      (short-circuits on the first pass) — the OR. This reproduces upstream's
@@ -162,16 +163,21 @@ def verify_data() -> bool:
 
 
 def run_script(py: str, script: str) -> bool:
-    """Run *script* under environment *py*; True iff it exits 0 and passes all assertions."""
+    """Run *script* under environment *py*; True iff every test case of the step passed.
+
+    The pass marker is a random token that never appears in the script file: it is
+    sent on stdin and read by the trusted prelude before any submitted code runs
+    (see build_script). The step passes only if the process exits 0 and the token is
+    the last line of stdout, which the prelude prints after the final assertion.
+    """
     token = uuid.uuid4().hex
-    sentinel = f"__SCICODE_TEST_PASSED_{token}__"
-    run_content = script.replace("__GRADE_SENTINEL_PLACEHOLDER__", sentinel)
     fd, path = tempfile.mkstemp(suffix=".py", prefix="scv_grade_", dir="/tmp")
     os.close(fd)
     try:
-        Path(path).write_text(run_content)
+        Path(path).write_text(script)
         p = subprocess.run(
             [py, path],
+            input=token + "\n",
             capture_output=True,
             text=True,
             timeout=STEP_TIMEOUT_SEC,
@@ -181,7 +187,8 @@ def run_script(py: str, script: str) -> bool:
             print("    stderr tail:")
             for ln in p.stderr.strip().splitlines()[-4:]:
                 print(f"      {ln}")
-        return p.returncode == 0 and sentinel in (p.stdout or "")
+        out_lines = (p.stdout or "").splitlines()
+        return p.returncode == 0 and bool(out_lines) and out_lines[-1] == token
     except subprocess.TimeoutExpired:
         print(f"    [timed out after {STEP_TIMEOUT_SEC}s]")
         return False
@@ -274,6 +281,7 @@ def build_script(problem_data: dict, solution: str, step: dict) -> str:
 
     clean_solution = process_segment(solution)
 
+    tests = list(step.get("test_cases", []))
     lines: list[str] = []
 
     # 1. Hoisted future imports at the very beginning of the module
@@ -281,41 +289,54 @@ def build_script(problem_data: dict, solution: str, step: dict) -> str:
         lines.extend(all_future_imports)
         lines.append("")
 
-    # 2. Required dependencies
+    # 2. Trusted prelude. It runs before any submitted code: it reads the pass token
+    # from stdin, loads the step's targets and keeps both, with the test cases, in a
+    # closure. The submitted functions live in the module namespace; the test cases
+    # run in a copy of it, so `target` is never a global the submission can read.
+    lines += [
+        "def _scv_bootstrap():",
+        "    import sys",
+        "    token = sys.stdin.readline().strip()",
+        f"    sys.path.insert(0, r'{TESTS_DIR.as_posix()}')",
+        "    from scicode_utils import process_hdf5_to_tuple",
+        f"    targets = process_hdf5_to_tuple({step['step_number']!r}, {len(tests)}, r'{H5_PATH.as_posix()}')",
+        f"    tests = {tests!r}",
+        "    def finish(module_globals):",
+        "        ns = {k: v for k, v in module_globals.items() if not k.startswith('_scv_')}",
+        "        for i, test_case in enumerate(tests):",
+        "            ns['target'] = targets[i]",
+        "            exec(compile(test_case, f'<test case {i}>', 'exec'), ns)",
+        "        sys.stdout.flush()",
+        "        print(token)",
+        "    return finish",
+        "_scv_finish = _scv_bootstrap()",
+        "del _scv_bootstrap",
+        "",
+    ]
+
+    # 3. Required dependencies
     if clean_deps:
         lines.append(clean_deps)
         lines.append("")
 
-    # 3. Inject gold code for the official skip steps BEFORE the solution
+    # 4. Inject gold code for the official skip steps BEFORE the solution
     # so that if candidate solution references skip-step functions during module loading,
     # they are defined.
     for g in gold_segments:
         lines.append(g)
         lines.append("")
 
-    # 4. Candidate submitted solution
+    # 5. Candidate submitted solution
     lines.append(clean_solution)
     lines.append("")
 
-    # 5. Re-inject gold code AFTER the solution to guarantee precedence over skipped steps
+    # 6. Re-inject gold code AFTER the solution to guarantee precedence over skipped steps
     for g in gold_segments:
         lines.append(g)
         lines.append("")
 
-    lines.append("import sys")
-    lines.append(f"sys.path.insert(0, r'{TESTS_DIR.as_posix()}')")
-    lines.append("from scicode_utils import process_hdf5_to_tuple")
-    tests = step.get("test_cases", [])
-    lines.append(
-        f"targets = process_hdf5_to_tuple({step['step_number']!r}, {len(tests)}, r'{H5_PATH.as_posix()}')"
-    )
-    for i, tc in enumerate(tests):
-        lines.append("")
-        lines.append(f"target = targets[{i}]")
-        lines.append(tc)
-    lines.append("")
-    # Print the verification sentinel at the very end after all assertions pass
-    lines.append("print('__GRADE_SENTINEL_PLACEHOLDER__')")
+    # 7. Run the test cases and print the pass token after the last assertion
+    lines.append("_scv_finish(globals())")
     return "\n".join(lines)
 
 
